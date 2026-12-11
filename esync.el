@@ -4,7 +4,7 @@
 
 ;; Author: Claude <claude@anthropic.com>
 ;; Created: 2025
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Keywords: files comm deploy
 ;; URL: https://github.com/your-name/esync
 ;; Package-Requires: ((emacs "28.1") (async "1.9"))
@@ -51,6 +51,39 @@
 ;;   M-x esync-download  -- pull current file/dir from a chosen destination
 ;;                          (prompts when multiple destinations are configured)
 ;;                          and reverts the buffer automatically.
+;;   M-x esync-sync      -- two-way rsync of the whole project with a
+;;                          destination; C-u for a dry run.
+;;
+;; ## Two-way sync
+;;
+;; `esync-sync' is run on demand, never on save.  rsync itself only copies
+;; one way, so esync keeps a snapshot of both sides after every sync (in
+;; `esync-sync-state-directory') and compares each side against it:
+;;
+;; - changed on one side      -> copied to the other side
+;; - deleted on one side      -> deleted on the other (asks first)
+;; - changed on both sides    -> conflict, see `esync-sync-conflict-action';
+;;                               at the prompt, L or R keeps that side for
+;;                               every remaining conflict
+;;
+;; The first sync of a pair has no snapshot.  When both sides are git
+;; checkouts of the same commit, that commit stands in for it; otherwise
+;; files present on one side are copied and files whose contents differ
+;; are treated as conflicts.
+;;
+;; With several destinations `esync-sync' offers to sync all of them: it
+;; goes through them in order and then again through all but the last, so
+;; the project directory relays every change to every destination.
+;; Destinations must be local or ssh-style TRAMP paths (/ssh:host:/dir).
+;; To sync without uploading on every save, set `esync-sync-dest-dir'
+;; instead of `esync-dest-dir':
+;;
+;;   ((nil . ((esync-sync-dest-dir . ("/ssh:server1:~/proj/"
+;;                                    "/ssh:server2:~/proj/"))
+;;            (esync-sync-excludes . (".git/" "#*#" ".#*")))))
+;;
+;; Paths matched by the root .gitignore are skipped too (see
+;; `esync-sync-ignore-files').
 ;;
 ;; Automatic upload on save is provided by `esync-mode' / `global-esync-mode'.
 ;;
@@ -185,16 +218,18 @@ looking for any entry in `esync-root-markers' (.git or .project).")
 
 (defun esync--detect-project-root ()
   "Return the project root by walking up from the current buffer's file.
+Buffers without a file (e.g. Dired) start from `default-directory'.
 Checks each directory for the presence of any entry in `esync-root-markers'
 (.git or .project by default).  Falls back to the buffer's directory if no
 marker is found.  Set `esync-project-root-marker' to force a specific marker."
   (let* ((markers (if esync-project-root-marker
                       (list esync-project-root-marker)
                     esync-root-markers))
+         (start (or buffer-file-name default-directory))
          (found (cl-some (lambda (marker)
-                           (locate-dominating-file buffer-file-name marker))
+                           (locate-dominating-file start marker))
                          markers)))
-    (file-truename (or found (file-name-directory buffer-file-name)))))
+    (file-truename (or found (file-name-directory start)))))
 
 (defun esync--base-dir ()
   "Return the base directory used when computing destination paths."
@@ -249,7 +284,9 @@ state (open connections, loaded packages) that a child cannot replicate."
   "Perform the actual copy FROM-PATH → TO-PATH and report result.
 Intended to run either in a thread or an async child process.
 VERBOSE controls whether a message is emitted on completion."
-  (let ((to-dir (file-name-directory to-path)))
+  (let ((to-dir (file-name-directory to-path))
+        (remote-file-name-inhibit-locks t)
+        (create-lockfiles nil))
     (unless (file-exists-p to-dir)
       (make-directory to-dir t))
     (condition-case err
@@ -316,7 +353,7 @@ or background thread.  It guarantees that:
   without needing to authenticate again.
 
 For non-TRAMP (local) paths this is a no-op."
-  (when-let ((remote-root (file-remote-p path)))
+  (when-let* ((remote-root (file-remote-p path)))
     ;; file-exists-p is the canonical lightweight probe: it opens the
     ;; connection if needed, authenticates, and returns quickly.
     ;; Any error or C-g here surfaces naturally to the user.
@@ -511,6 +548,635 @@ After a successful download the current buffer is reverted."
     (when buf
       (with-current-buffer buf
         (revert-buffer t t t)))))
+
+;;;; Two-way sync (rsync)
+
+(defcustom esync-rsync-program "rsync"
+  "The rsync executable used by `esync-sync'."
+  :type 'string
+  :group 'esync)
+
+(defcustom esync-sync-conflict-action 'ask
+  "What `esync-sync' does with a file changed on both sides.
+
+- `ask'    -- ask for each file: keep local, keep remote, or skip;
+              L or R keeps that side for every remaining conflict
+- `skip'   -- leave both copies alone and report the file
+- `newer'  -- keep the copy with the later modification time
+- `local'  -- always keep the local copy
+- `remote' -- always keep the remote copy"
+  :type '(choice (const :tag "Ask for each file" ask)
+                 (const :tag "Leave both copies" skip)
+                 (const :tag "Keep the newer copy" newer)
+                 (const :tag "Keep the local copy" local)
+                 (const :tag "Keep the remote copy" remote))
+  :group 'esync)
+
+(defcustom esync-sync-confirm-deletions t
+  "When non-nil, `esync-sync' asks before propagating deletions."
+  :type 'boolean
+  :group 'esync)
+
+(defcustom esync-sync-state-directory (locate-user-emacs-file "esync/")
+  "Directory holding the snapshots `esync-sync' compares each side against."
+  :type 'directory
+  :group 'esync)
+
+;;;###autoload
+(progn
+  (defvar-local esync-sync-dest-dir nil
+    "Destination(s) for `esync-sync', local or ssh-style TRAMP directories.
+A string or a list of strings.  When nil, `esync-sync' falls back to
+`esync-dest-dir'.  Unlike that variable, setting this does not upload
+files on save.")
+  (put 'esync-sync-dest-dir 'safe-local-variable
+       (lambda (obj)
+         (or (stringp obj)
+             (and (listp obj) (cl-every #'stringp obj))))))
+
+;;;###autoload
+(progn
+  (defvar-local esync-sync-excludes '(".git/" "#*#" ".#*" "*~")
+    "rsync exclude patterns applied by `esync-sync' on both sides.")
+  (put 'esync-sync-excludes 'safe-local-variable
+       (lambda (obj)
+         (and (listp obj) (cl-every #'stringp obj)))))
+
+;;;###autoload
+(progn
+  (defvar-local esync-sync-ignore-files '(".gitignore")
+    "Gitignore-style files at the project root whose patterns `esync-sync' skips.
+Only the local copies at the root are read, and their patterns apply to
+both sides, so a file ignored on one side is never mistaken for a
+deletion.  Negated patterns (!pattern) are not supported and dropped.")
+  (put 'esync-sync-ignore-files 'safe-local-variable
+       (lambda (obj)
+         (and (listp obj) (cl-every #'stringp obj)))))
+
+(defun esync--ignore-file-patterns (root)
+  "Return rsync exclude patterns from `esync-sync-ignore-files' in ROOT."
+  (cl-loop
+   for name in esync-sync-ignore-files
+   for file = (expand-file-name name root)
+   when (file-readable-p file)
+   append
+   (with-temp-buffer
+     (insert-file-contents file)
+     (cl-loop
+      for line in (split-string (buffer-string) "\n")
+      for pat = (string-trim-right line)
+      unless (or (string-empty-p pat)
+                 (string-prefix-p "#" pat)
+                 (string-prefix-p "!" pat))
+      collect
+      (let ((pat (if (string-match-p "\\`\\\\[#!]" pat) (substring pat 1) pat)))
+        ;; Git anchors a pattern containing an inner slash to the root;
+        ;; rsync would match it at any depth.
+        (if (and (not (string-prefix-p "/" pat))
+                 (not (string-prefix-p "**/" pat))
+                 (string-match-p "/." pat))
+            (concat "/" pat)
+          pat))))))
+
+(defun esync--rsync-location (dir)
+  "Return DIR as an rsync location ending in a slash.
+TRAMP paths become [USER@]HOST:PATH, so their method must be ssh-like."
+  (let ((dir (file-name-as-directory dir)))
+    (cond
+     ((not (file-remote-p dir)) (expand-file-name dir))
+     ((file-remote-p dir 'hop)
+      (user-error "esync: multi-hop paths are not supported: %s" dir))
+     (t
+      (let ((user (file-remote-p dir 'user))
+            (path (file-remote-p dir 'localname)))
+        ;; rsync resolves relative remote paths against the login home,
+        ;; but does not expand a literal "~" in every mode (e.g. with
+        ;; --files-from and protected args), so drop the "~/" prefix.
+        (format "%s%s:%s"
+                (if user (concat user "@") "")
+                (file-remote-p dir 'host)
+                (if (string-prefix-p "~/" path)
+                    (let ((rel (substring path 2)))
+                      (if (string-empty-p rel) "./" rel))
+                  path)))))))
+
+(defun esync--rsync (args callback)
+  "Run rsync with ARGS in the background, see `esync--run' for CALLBACK."
+  (esync--run (cons esync-rsync-program args) callback))
+
+(defun esync--files-from (paths)
+  "Write PATHS to a temporary file for rsync --from0 --files-from."
+  (let ((file (make-temp-file "esync-files-"))
+        (coding-system-for-write 'utf-8-unix))
+    (with-temp-file file
+      (dolist (path paths)
+        (insert path 0)))
+    file))
+
+(defun esync--rsync-unescape (name)
+  "Undo rsync's \\#ooo escaping of control characters in NAME."
+  (replace-regexp-in-string
+   "\\\\#\\([0-7][0-7][0-7]\\)"
+   (lambda (m) (string (string-to-number (substring m 2) 8)))
+   name t t))
+
+(defun esync--parse-listing (output)
+  "Parse rsync --list-only OUTPUT into a table of path -> (SIZE MTIME).
+Directories and special files are left out."
+  (let ((table (make-hash-table :test #'equal)))
+    (dolist (line (split-string output "\n" t))
+      (when (string-match
+             "\\`\\([-l]\\)[^ ]* +\\([0-9,]+\\) \\([0-9/]+ [0-9:]+\\) \\(.+\\)\\'"
+             line)
+        (let ((type (match-string 1 line))
+              (size (string-replace "," "" (match-string 2 line)))
+              (mtime (match-string 3 line))
+              (name (match-string 4 line)))
+          (when (equal type "l")
+            (setq name (replace-regexp-in-string " -> .*\\'" "" name)))
+          (puthash (esync--rsync-unescape name) (list size mtime) table))))
+    table))
+
+(defun esync--set (paths)
+  "Return a hash table with PATHS as keys, for fast membership tests."
+  (let ((set (make-hash-table :test #'equal)))
+    (dolist (path paths set)
+      (puthash path t set))))
+
+(defun esync--all-paths (&rest tables)
+  "Return a hash table holding the keys of all TABLES."
+  (let ((paths (make-hash-table :test #'equal)))
+    (dolist (table tables paths)
+      (maphash (lambda (path _) (puthash path t paths)) table))))
+
+(defun esync--sync-state-file (local-loc remote-loc)
+  "Return the snapshot file for the pair LOCAL-LOC and REMOTE-LOC."
+  (expand-file-name (concat (md5 (concat local-loc "\0" remote-loc)) ".eld")
+                    esync-sync-state-directory))
+
+(defun esync--sync-read-state (file)
+  "Read the snapshot FILE into a table of path -> (LOCAL-SIG . REMOTE-SIG)."
+  (let ((table (make-hash-table :test #'equal)))
+    (when (file-readable-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (dolist (entry (plist-get (read (current-buffer)) :files))
+          (puthash (car entry) (cdr entry) table))))
+    table))
+
+(defun esync--sync-write-state (file local-loc remote-loc table)
+  "Write TABLE as the snapshot FILE for LOCAL-LOC and REMOTE-LOC."
+  (make-directory (file-name-directory file) t)
+  (let ((entries nil)
+        (print-length nil)
+        (print-level nil)
+        (coding-system-for-write 'utf-8-unix))
+    (maphash (lambda (path sigs) (push (cons path sigs) entries)) table)
+    (with-temp-file file
+      (prin1 (list :local local-loc :remote remote-loc :files entries)
+             (current-buffer)))))
+
+(defun esync--sync-plan (local remote base)
+  "Compare the LOCAL and REMOTE listings against the BASE snapshot.
+Return an alist mapping `push', `pull', `delete-local', `delete-remote'
+and `conflict' to lists of paths."
+  (let ((plan (list (list 'push) (list 'pull) (list 'delete-local)
+                    (list 'delete-remote) (list 'conflict))))
+    (maphash
+     (lambda (path _)
+       (let* ((l (gethash path local))
+              (r (gethash path remote))
+              (b (gethash path base))
+              (action
+               (cond
+                ((and l r (equal l r)) nil)
+                ((null b) (cond ((and l r) 'conflict) (l 'push) (r 'pull)))
+                ((not (equal r (cdr b)))
+                 (cond ((not (equal l (car b))) (and (or l r) 'conflict))
+                       (r 'pull)
+                       (t 'delete-local)))
+                ((not (equal l (car b))) (if l 'push 'delete-remote)))))
+         (when action
+           (push path (alist-get action plan)))))
+     (esync--all-paths local remote base))
+    plan))
+
+(defun esync--sync-sig-desc (sig)
+  "Describe the file signature SIG for a conflict prompt."
+  (if sig (cadr sig) "deleted"))
+
+(defvar esync--sync-conflict-choice nil
+  "Side chosen with L or R for the remaining conflicts of one sync.")
+
+(defun esync--sync-resolve (path l r)
+  "Return `local', `remote' or nil (skip) for PATH changed on both sides.
+L and R are the local and remote signatures, nil when deleted."
+  (pcase (or esync--sync-conflict-choice esync-sync-conflict-action)
+    ('skip nil)
+    ('local 'local)
+    ('remote 'remote)
+    ('newer (if (or (null r) (and l (string< (cadr r) (cadr l))))
+                'local
+              'remote))
+    (_
+     (let ((inhibit-quit nil))
+       (pcase (car (read-multiple-choice
+                    (format "esync: %s changed on both sides (local %s, remote %s)"
+                            path (esync--sync-sig-desc l) (esync--sync-sig-desc r))
+                    '((?l "local" "keep the local copy")
+                      (?r "remote" "keep the remote copy")
+                      (?L "all local" "keep the local copy of every remaining conflict")
+                      (?R "all remote" "keep the remote copy of every remaining conflict")
+                      (?s "skip" "leave both copies for now"))))
+         (?l 'local)
+         (?r 'remote)
+         (?L (setq esync--sync-conflict-choice 'local))
+         (?R (setq esync--sync-conflict-choice 'remote)))))))
+
+(defun esync--sync-show-plan (root dest plan &optional append)
+  "Display PLAN for syncing ROOT with DEST in the *esync-sync* buffer.
+With APPEND non-nil, add it after the plans already shown."
+  (with-current-buffer (get-buffer-create "*esync-sync*")
+    (unless (derived-mode-p 'special-mode)
+      (special-mode))
+    (let ((inhibit-read-only t))
+      (if append
+          (goto-char (point-max))
+        (erase-buffer))
+      (insert (format "esync-sync  %s  <->  %s\n\n" root dest))
+      (pcase-dolist (`(,key . ,label)
+                     '((pull . "Pull (remote -> local)")
+                       (push . "Push (local -> remote)")
+                       (delete-local . "Delete locally")
+                       (delete-remote . "Delete on remote")
+                       (conflict . "Changed on both sides")))
+        (when-let* ((paths (alist-get key plan)))
+          (insert (format "%s: %d\n" label (length paths)))
+          (dolist (path (sort (copy-sequence paths) #'string<))
+            (insert "  " path "\n"))
+          (insert "\n")))
+      (goto-char (point-min)))
+    (display-buffer (current-buffer))))
+
+(defun esync--sync-transfer (paths from to excludes callback &optional delete)
+  "Copy PATHS from rsync location FROM to TO, then call CALLBACK.
+With DELETE non-nil, PATHS are instead missing from FROM and get deleted
+from TO.  CALLBACK receives the same arguments as for `esync--rsync'."
+  (if (null paths)
+      (funcall callback t "")
+    (let ((list-file (esync--files-from paths)))
+      (esync--rsync (append '("-a" "--from0")
+                            (and delete '("--delete-missing-args"))
+                            (list (concat "--files-from=" list-file))
+                            excludes (list from to))
+                    (lambda (ok out)
+                      (delete-file list-file)
+                      (funcall callback ok out))))))
+
+(defun esync--sync-differing (paths local-loc remote-loc callback)
+  "Call CALLBACK with those PATHS whose contents differ between both sides."
+  (if (null paths)
+      (funcall callback t nil)
+    (let ((list-file (esync--files-from paths)))
+      (esync--rsync (list "-nc" "-8" "--from0" "--out-format=%n"
+                          (concat "--files-from=" list-file)
+                          local-loc remote-loc)
+                    (lambda (ok out)
+                      (delete-file list-file)
+                      (funcall callback ok
+                               (if ok
+                                   (mapcar #'esync--rsync-unescape
+                                           (split-string out "\n" t))
+                                 out)))))))
+
+(defconst esync--sync-all "*all destinations*"
+  "Choice offered by `esync-sync' to sync with every destination.")
+
+;;;###autoload
+(defun esync-sync (&optional dry-run)
+  "Synchronise the project with a destination in both directions.
+Files changed on one side since the last sync are copied to the other,
+deletions are propagated, and files changed on both sides are handled
+according to `esync-sync-conflict-action'.
+
+The destinations are `esync-sync-dest-dir', else `esync-dest-dir', else
+read from the user.  With several destinations, choose one or all of
+them; syncing all goes through them in order and then once more through
+all but the last, so every destination ends up with every change.
+
+With prefix argument DRY-RUN, only show what would be done."
+  (interactive "P")
+  (let* ((root (file-name-as-directory (esync--base-dir)))
+         (dests (if esync-sync-dest-dir
+                    (if (stringp esync-sync-dest-dir)
+                        (list esync-sync-dest-dir)
+                      esync-sync-dest-dir)
+                  (esync--dest-dirs)))
+         (targets
+          (cond
+           ((cdr dests)
+            (let ((choice (completing-read "esync sync with: "
+                                           (cons esync--sync-all dests) nil t)))
+              (if (equal choice esync--sync-all) dests (list choice))))
+           (dests dests)
+           (t (list (read-directory-name
+                     "esync sync with (e.g. /ssh:host:~/dir/): ")))))
+         (excludes (mapcar (lambda (pat) (concat "--exclude=" pat))
+                           (append esync-sync-excludes
+                                   (esync--ignore-file-patterns root)))))
+    (when (file-remote-p root)
+      (user-error "esync: the project root must be local: %s" root))
+    (when dry-run
+      (with-current-buffer (get-buffer-create "*esync-sync*")
+        (let ((inhibit-read-only t))
+          (erase-buffer))))
+    (esync--sync-chain root
+                       (if (and (cdr targets) (not dry-run))
+                           (append targets (butlast targets))
+                         targets)
+                       excludes dry-run)))
+
+(defun esync--sync-chain (root dests excludes dry-run)
+  "Sync ROOT with each of DESTS in turn, stopping at the first failure."
+  (when dests
+    (esync--sync-one
+     root (car dests) excludes dry-run
+     (lambda (ok)
+       (if ok
+           (esync--sync-chain root (cdr dests) excludes dry-run)
+         (when (cdr dests)
+           (message "esync: stopped before syncing %s"
+                    (string-join (delete-dups (copy-sequence (cdr dests))) ", "))))))))
+
+(defun esync--sync-one (root dest excludes dry-run done)
+  "Sync ROOT with DEST, then call DONE with non-nil on success.
+EXCLUDES are rsync arguments; DRY-RUN only shows the plan."
+  (let* ((local-loc (esync--rsync-location root))
+         (remote-loc (esync--rsync-location dest))
+         (state-file (esync--sync-state-file local-loc remote-loc))
+         (list-args (append '("-a" "-8" "--list-only") excludes)))
+    (message "esync: scanning %s and %s..." root dest)
+    (esync--rsync
+     (append list-args (list local-loc))
+     (lambda (ok out)
+       (if (not ok)
+           (esync--sync-fail done "listing %s\n  %s" root out)
+         (let ((local (esync--parse-listing out)))
+           (esync--rsync
+            (append list-args (list remote-loc))
+            (lambda (ok out)
+              (if (not ok)
+                  (esync--sync-fail done "listing %s\n  %s" dest out)
+                (let ((remote (esync--parse-listing out))
+                      (base (esync--sync-read-state state-file)))
+                  (if (> (hash-table-count base) 0)
+                      (esync--sync-continue
+                       root dest local-loc remote-loc state-file excludes
+                       dry-run local remote base done)
+                    ;; First sync of this pair: fall back to git.
+                    (esync--git-base
+                     root dest local remote
+                     (lambda (base)
+                       (esync--sync-continue
+                        root dest local-loc remote-loc state-file excludes
+                        dry-run local remote base done))))))))))))))
+
+(defun esync--sync-fail (done format-string &rest args)
+  "Report a failed sync with FORMAT-STRING and ARGS, then call DONE with nil."
+  (message "esync: FAILED %s" (apply #'format format-string args))
+  (funcall done nil))
+
+(defun esync--sync-continue (root dest local-loc remote-loc state-file
+                                  excludes dry-run local remote base done)
+  "Plan the sync of ROOT with DEST from the LOCAL and REMOTE listings.
+BASE is the snapshot to compare against.  LOCAL-LOC, REMOTE-LOC,
+STATE-FILE, EXCLUDES, DRY-RUN and DONE are as in `esync--sync-one'."
+  (let* ((plan (esync--sync-plan local remote base))
+         (candidates (cl-remove-if-not
+                      (lambda (path) (and (gethash path local) (gethash path remote)))
+                      (alist-get 'conflict plan))))
+    ;; Files touched on both sides may still have identical contents.
+    (esync--sync-differing
+     candidates local-loc remote-loc
+     (lambda (ok differing)
+       (if (not ok)
+           (esync--sync-fail done "comparing contents\n  %s" differing)
+         (let ((same (esync--set candidates)))
+           (dolist (path differing)
+             (remhash path same))
+           (setf (alist-get 'conflict plan)
+                 (cl-remove-if (lambda (path) (gethash path same))
+                               (alist-get 'conflict plan))))
+         (if dry-run
+             (progn
+               (esync--sync-show-plan root dest plan t)
+               (message "esync: dry run, nothing changed")
+               (funcall done t))
+           (run-at-time
+            0 nil #'esync--sync-apply
+            root dest local-loc remote-loc state-file excludes
+            local remote base plan done)))))))
+
+(defun esync--sync-apply (root dest local-loc remote-loc state-file excludes
+                               local remote base plan done)
+  "Resolve conflicts in PLAN, confirm, and run it.
+The arguments are as passed to `esync--sync-continue'."
+  (let ((skipped nil)
+        (esync--sync-conflict-choice nil))
+    (dolist (path (alist-get 'conflict plan))
+      (let ((l (gethash path local))
+            (r (gethash path remote)))
+        (pcase (esync--sync-resolve path l r)
+          ('local (push path (alist-get (if l 'push 'delete-remote) plan)))
+          ('remote (push path (alist-get (if r 'pull 'delete-local) plan)))
+          (_ (push path skipped)))))
+    (let* ((pulls (alist-get 'pull plan))
+           (pushes (alist-get 'push plan))
+           (del-local (alist-get 'delete-local plan))
+           (del-remote (alist-get 'delete-remote plan))
+           (dirty (cl-loop for path in (append pulls del-local)
+                           for buf = (find-buffer-visiting (expand-file-name path root))
+                           when (and buf (buffer-modified-p buf))
+                           collect (buffer-name buf))))
+      (cond
+       (dirty
+        (message "esync: sync cancelled, save or revert first: %s"
+                 (string-join dirty ", "))
+        (funcall done nil))
+       ((and esync-sync-confirm-deletions
+             (or del-local del-remote)
+             (progn
+               (esync--sync-show-plan root dest plan)
+               (not (yes-or-no-p
+                     (format "esync: delete %d local and %d files on %s? "
+                             (length del-local) (length del-remote) dest)))))
+        (message "esync: sync cancelled")
+        (funcall done nil))
+       (t
+        (esync--sync-transfer
+         pulls remote-loc local-loc excludes
+         (lambda (ok out)
+           (if (not ok)
+               (esync--sync-fail done "pulling from %s\n  %s" dest out)
+             (esync--sync-transfer
+              pushes local-loc remote-loc excludes
+              (lambda (ok out)
+                (if (not ok)
+                    (esync--sync-fail done "pushing to %s\n  %s" dest out)
+                  (esync--sync-transfer
+                   del-remote local-loc remote-loc excludes
+                   (lambda (ok out)
+                     (if (not ok)
+                         (esync--sync-fail done "deleting on %s\n  %s" dest out)
+                       (dolist (path del-local)
+                         (delete-file (expand-file-name path root) t))
+                       (esync--sync-write-state
+                        state-file local-loc remote-loc
+                        (esync--sync-new-state local remote base plan skipped))
+                       (dolist (path pulls)
+                         (esync--revert-buffer (expand-file-name path root)))
+                       (message "esync: synced %s <-> %s: %d pulled, %d pushed, %d deleted%s"
+                                root dest (length pulls) (length pushes)
+                                (+ (length del-local) (length del-remote))
+                                (if skipped
+                                    (format ", %d conflicts skipped: %s"
+                                            (length skipped)
+                                            (string-join skipped ", "))
+                                  ""))
+                       (funcall done t)))
+                   t))))))))))))
+
+;;;; Git base for a first sync
+
+(defconst esync--git-separator "--esync--"
+  "Separator between the file lists printed by `esync--git-command'.")
+
+(defconst esync--git-command
+  (concat "git rev-parse HEAD && git ls-files -z && printf '\\0"
+          esync--git-separator
+          "\\0' && git diff --name-only -z --no-renames --relative HEAD")
+  "Shell command printing HEAD, the tracked files and the files changed since HEAD.")
+
+(defun esync--run (command callback)
+  "Run COMMAND, a list of program and arguments, in the background.
+CALLBACK receives non-nil on success and the output: standard output on
+success, error output (or the exit status) on failure."
+  (let ((out (generate-new-buffer " *esync-process*"))
+        (err (generate-new-buffer " *esync-process-err*")))
+    (make-process
+     :name "esync"
+     :command command
+     :buffer out
+     :stderr err
+     :coding 'utf-8
+     :connection-type 'pipe
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (unless (process-live-p proc)
+         (let* ((status (process-exit-status proc))
+                (ok (zerop status))
+                (text (if ok
+                          (with-current-buffer out (buffer-string))
+                        (let ((msg (string-trim
+                                    (with-current-buffer err (buffer-string)))))
+                          (if (string-empty-p msg)
+                              (format "%s exited with status %d" (car command) status)
+                            msg)))))
+           (kill-buffer out)
+           (kill-buffer err)
+           (funcall callback ok text)))))))
+
+(defun esync--git-state (dir callback)
+  "Read the git state of DIR, which may be an ssh-style TRAMP path.
+Call CALLBACK with nil when DIR is not in a git repository, else with
+a plist (:head COMMIT :tracked TABLE :changed TABLE) whose paths are
+relative to DIR."
+  (let* ((dir (file-name-as-directory dir))
+         (host (file-remote-p dir 'host))
+         (path (if host (file-remote-p dir 'localname) (expand-file-name dir)))
+         (cd (concat "cd "
+                     (if (string-prefix-p "~/" path)
+                         (concat "~/" (shell-quote-argument (substring path 2)))
+                       (shell-quote-argument path))
+                     " && " esync--git-command))
+         (user (and host (file-remote-p dir 'user))))
+    (esync--run
+     (if host
+         (list "ssh" (concat (if user (concat user "@") "") host) cd)
+       (list shell-file-name shell-command-switch cd))
+     (lambda (ok out)
+       (funcall
+        callback
+        (when-let* ((ok ok)
+                    (newline (string-search "\n" out))
+                    (sep (string-search (concat "\0" esync--git-separator "\0") out)))
+          (list :head (substring out 0 newline)
+                :tracked (esync--set (split-string (substring out (1+ newline) sep) "\0" t))
+                :changed (esync--set
+                          (split-string
+                           (substring out (+ sep (length esync--git-separator) 2))
+                           "\0" t)))))))))
+
+(defun esync--git-base (root dest local remote callback)
+  "Call CALLBACK with a snapshot of ROOT and DEST derived from git.
+When both are git checkouts of the same commit, that commit stands in
+for the last sync: a tracked file counts as changed on a side only if
+git reports it changed there.  Otherwise CALLBACK gets an empty
+snapshot.  LOCAL and REMOTE are the current listings."
+  (esync--git-state
+   root
+   (lambda (lgit)
+     (if (not lgit)
+         (funcall callback (make-hash-table :test #'equal))
+       (esync--git-state
+        dest
+        (lambda (rgit)
+          (let ((base (make-hash-table :test #'equal)))
+            (if (not (and rgit (equal (plist-get lgit :head) (plist-get rgit :head))))
+                (message "esync: no common git commit, first sync compares contents")
+              (message "esync: first sync, using git commit %s as the common base"
+                       (substring (plist-get lgit :head) 0 7))
+              (let ((lchanged (plist-get lgit :changed))
+                    (rchanged (plist-get rgit :changed)))
+                (maphash
+                 (lambda (path _)
+                   (puthash path
+                            (cons (if (gethash path lchanged) 'changed
+                                    (gethash path local))
+                                  (if (gethash path rchanged) 'changed
+                                    (gethash path remote)))
+                            base))
+                 (esync--all-paths (plist-get lgit :tracked) lchanged
+                                   (plist-get rgit :tracked) rchanged))))
+            (funcall callback base))))))))
+
+(defun esync--sync-new-state (local remote base plan skipped)
+  "Return the snapshot after running PLAN on the LOCAL and REMOTE listings.
+Paths in SKIPPED keep their entry from BASE, so they are reported as
+conflicts again next time."
+  (let ((state (make-hash-table :test #'equal))
+        (skipped (esync--set skipped))
+        (pushes (esync--set (alist-get 'push plan)))
+        (pulls (esync--set (alist-get 'pull plan)))
+        (del-local (esync--set (alist-get 'delete-local plan)))
+        (del-remote (esync--set (alist-get 'delete-remote plan))))
+    (maphash
+     (lambda (path _)
+       (if (gethash path skipped)
+           (when-let* ((b (gethash path base)))
+             (puthash path b state))
+         (let ((l (gethash path local))
+               (r (gethash path remote)))
+           (cond
+            ((gethash path pushes) (setq r l))
+            ((gethash path pulls) (setq l r))
+            ((gethash path del-local) (setq l nil))
+            ((gethash path del-remote) (setq r nil)))
+           (when (or l r)
+             (puthash path (cons l r) state)))))
+     (esync--all-paths local remote base))
+    state))
 
 ;;;; Minor mode
 

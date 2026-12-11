@@ -282,7 +282,9 @@ state (open connections, loaded packages) that a child cannot replicate."
   "Perform the actual copy FROM-PATH → TO-PATH and report result.
 Intended to run either in a thread or an async child process.
 VERBOSE controls whether a message is emitted on completion."
-  (let ((to-dir (file-name-directory to-path)))
+  (let ((to-dir (file-name-directory to-path))
+        (remote-file-name-inhibit-locks t)
+        (create-lockfiles nil))
     (unless (file-exists-p to-dir)
       (make-directory to-dir t))
     (condition-case err

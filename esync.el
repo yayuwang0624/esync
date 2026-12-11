@@ -62,7 +62,9 @@
 ;;
 ;; - changed on one side      -> copied to the other side
 ;; - deleted on one side      -> deleted on the other (asks first)
-;; - changed on both sides    -> conflict, see `esync-sync-conflict-action'
+;; - changed on both sides    -> conflict, see `esync-sync-conflict-action';
+;;                               at the prompt, L or R keeps that side for
+;;                               every remaining conflict
 ;;
 ;; The first sync of a pair has no snapshot.  When both sides are git
 ;; checkouts of the same commit, that commit stands in for it; otherwise
@@ -557,12 +559,17 @@ After a successful download the current buffer is reverted."
 (defcustom esync-sync-conflict-action 'ask
   "What `esync-sync' does with a file changed on both sides.
 
-- `ask'   -- ask for each file: keep local, keep remote, or skip
-- `skip'  -- leave both copies alone and report the file
-- `newer' -- keep the copy with the later modification time"
+- `ask'    -- ask for each file: keep local, keep remote, or skip;
+              L or R keeps that side for every remaining conflict
+- `skip'   -- leave both copies alone and report the file
+- `newer'  -- keep the copy with the later modification time
+- `local'  -- always keep the local copy
+- `remote' -- always keep the remote copy"
   :type '(choice (const :tag "Ask for each file" ask)
                  (const :tag "Leave both copies" skip)
-                 (const :tag "Keep the newer copy" newer))
+                 (const :tag "Keep the newer copy" newer)
+                 (const :tag "Keep the local copy" local)
+                 (const :tag "Keep the remote copy" remote))
   :group 'esync)
 
 (defcustom esync-sync-confirm-deletions t
@@ -758,11 +765,16 @@ and `conflict' to lists of paths."
   "Describe the file signature SIG for a conflict prompt."
   (if sig (cadr sig) "deleted"))
 
+(defvar esync--sync-conflict-choice nil
+  "Side chosen with L or R for the remaining conflicts of one sync.")
+
 (defun esync--sync-resolve (path l r)
   "Return `local', `remote' or nil (skip) for PATH changed on both sides.
 L and R are the local and remote signatures, nil when deleted."
-  (pcase esync-sync-conflict-action
+  (pcase (or esync--sync-conflict-choice esync-sync-conflict-action)
     ('skip nil)
+    ('local 'local)
+    ('remote 'remote)
     ('newer (if (or (null r) (and l (string< (cadr r) (cadr l))))
                 'local
               'remote))
@@ -773,9 +785,13 @@ L and R are the local and remote signatures, nil when deleted."
                             path (esync--sync-sig-desc l) (esync--sync-sig-desc r))
                     '((?l "local" "keep the local copy")
                       (?r "remote" "keep the remote copy")
+                      (?L "all local" "keep the local copy of every remaining conflict")
+                      (?R "all remote" "keep the remote copy of every remaining conflict")
                       (?s "skip" "leave both copies for now"))))
          (?l 'local)
-         (?r 'remote))))))
+         (?r 'remote)
+         (?L (setq esync--sync-conflict-choice 'local))
+         (?R (setq esync--sync-conflict-choice 'remote)))))))
 
 (defun esync--sync-show-plan (root dest plan &optional append)
   "Display PLAN for syncing ROOT with DEST in the *esync-sync* buffer.
@@ -965,7 +981,8 @@ STATE-FILE, EXCLUDES, DRY-RUN and DONE are as in `esync--sync-one'."
                                local remote base plan done)
   "Resolve conflicts in PLAN, confirm, and run it.
 The arguments are as passed to `esync--sync-continue'."
-  (let ((skipped nil))
+  (let ((skipped nil)
+        (esync--sync-conflict-choice nil))
     (dolist (path (alist-get 'conflict plan))
       (let ((l (gethash path local))
             (r (gethash path remote)))

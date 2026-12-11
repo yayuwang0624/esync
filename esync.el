@@ -80,6 +80,9 @@
 ;;                                    "/ssh:server2:~/proj/"))
 ;;            (esync-sync-excludes . (".git/" "#*#" ".#*")))))
 ;;
+;; Paths matched by the root .gitignore are skipped too (see
+;; `esync-sync-ignore-files').
+;;
 ;; Automatic upload on save is provided by `esync-mode' / `global-esync-mode'.
 ;;
 ;; ## TRAMP + async notes
@@ -590,6 +593,42 @@ files on save.")
        (lambda (obj)
          (and (listp obj) (cl-every #'stringp obj)))))
 
+;;;###autoload
+(progn
+  (defvar-local esync-sync-ignore-files '(".gitignore")
+    "Gitignore-style files at the project root whose patterns `esync-sync' skips.
+Only the local copies at the root are read, and their patterns apply to
+both sides, so a file ignored on one side is never mistaken for a
+deletion.  Negated patterns (!pattern) are not supported and dropped.")
+  (put 'esync-sync-ignore-files 'safe-local-variable
+       (lambda (obj)
+         (and (listp obj) (cl-every #'stringp obj)))))
+
+(defun esync--ignore-file-patterns (root)
+  "Return rsync exclude patterns from `esync-sync-ignore-files' in ROOT."
+  (cl-loop
+   for name in esync-sync-ignore-files
+   for file = (expand-file-name name root)
+   when (file-readable-p file)
+   append
+   (with-temp-buffer
+     (insert-file-contents file)
+     (cl-loop
+      for line in (split-string (buffer-string) "\n")
+      for pat = (string-trim-right line)
+      unless (or (string-empty-p pat)
+                 (string-prefix-p "#" pat)
+                 (string-prefix-p "!" pat))
+      collect
+      (let ((pat (if (string-match-p "\\`\\\\[#!]" pat) (substring pat 1) pat)))
+        ;; Git anchors a pattern containing an inner slash to the root;
+        ;; rsync would match it at any depth.
+        (if (and (not (string-prefix-p "/" pat))
+                 (not (string-prefix-p "**/" pat))
+                 (string-match-p "/." pat))
+            (concat "/" pat)
+          pat))))))
+
 (defun esync--rsync-location (dir)
   "Return DIR as an rsync location ending in a slash.
 TRAMP paths become [USER@]HOST:PATH, so their method must be ssh-like."
@@ -825,7 +864,8 @@ With prefix argument DRY-RUN, only show what would be done."
            (t (list (read-directory-name
                      "esync sync with (e.g. /ssh:host:~/dir/): ")))))
          (excludes (mapcar (lambda (pat) (concat "--exclude=" pat))
-                           esync-sync-excludes)))
+                           (append esync-sync-excludes
+                                   (esync--ignore-file-patterns root)))))
     (when (file-remote-p root)
       (user-error "esync: the project root must be local: %s" root))
     (when dry-run
